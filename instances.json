@@ -1,0 +1,42 @@
+{
+  "ch4-4-b1": {
+    "rows": 72,
+    "columns": 16,
+    "nnz": 144,
+    "cap": 37,
+    "volume": 20,
+    "coordinate_sha256": "dc4b58fa5c4cb79fd80502fda2a5c7bee7f8b8cab1d03d5a7d1e3e9c47a02176",
+    "upstream_file": "ch4-4-b1.mtx-I3",
+    "upstream_sha256": "ea1c7398e87294f0be3874ac510f60a2be601a2495940f9375e1f4a4b3c3175a"
+  },
+  "Maragal_1": {
+    "rows": 32,
+    "columns": 14,
+    "nnz": 234,
+    "cap": 60,
+    "volume": 28,
+    "coordinate_sha256": "92eceda4adb8574cfb8076ff2df7fe17c3c8808ffa146b20094dcd5bbc2c65ba",
+    "upstream_file": "Maragal_1.mtx-I3",
+    "upstream_sha256": "4b079b858f509f014a2b8b0c6479cf359482ba2cb2a6981a8e872f5bf5e94cf6"
+  },
+  "Trefethen_20b": {
+    "rows": 19,
+    "columns": 19,
+    "nnz": 147,
+    "cap": 38,
+    "volume": 31,
+    "coordinate_sha256": "041c08a6c457bb5bb58ecebfaec6d9bf2235edd2b055c2be45e4a28c5a97c1e5",
+    "upstream_file": "Trefethen_20b.mtx-I2f",
+    "upstream_sha256": "eeace5bb9736eeb53f745953bd5cd294dd14dff1870869bb16398b9be1838da7"
+  },
+  "ibm32": {
+    "rows": 32,
+    "columns": 32,
+    "nnz": 126,
+    "cap": 32,
+    "volume": 25,
+    "coordinate_sha256": "ec2e5682569953c1d69a5f60165d01b35a3e6b8003cb12db76a8331f53ce877e",
+    "upstream_file": "ibm32.mtx-I2f",
+    "upstream_sha256": "ee99df79fd94a146700f761006697ec6614dd5356a3d5f54a2e1fd2f720b0de4"
+  }
+}

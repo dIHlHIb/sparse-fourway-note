@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Check the partitions and optionally recompute exhaustive lower bounds."""
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+INSTANCES = json.loads((ROOT / "instances.json").read_text())
+SRC = ROOT / "src"
+
+
+def require(test, message):
+    if not test:
+        raise ValueError(message)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def coords_bytes(coords):
+    return "".join(f"{i} {j}\n" for i, j in sorted(coords)).encode()
+
+
+def witness(name, upstream, candidate=None):
+    m = INSTANCES[name]
+    path = candidate or (ROOT / "witnesses" / (name + ".txt"))
+    rows = [tuple(map(int, line.split())) for line in path.read_text().splitlines()]
+    coords = [(i, j) for i, j, _ in rows]
+    require(len(rows) == len(set(coords)) == m["nnz"], "duplicate or missing entries")
+    require(all(1 <= i <= m["rows"] and 1 <= j <= m["columns"] and 1 <= p <= 4 for i, j, p in rows), "index out of bounds")
+    require(digest(coords_bytes(coords)) == m["coordinate_sha256"], "matrix coordinate mismatch")
+    if upstream:
+        data = (upstream / m["upstream_file"]).read_bytes()
+        require(digest(data) == m["upstream_sha256"], "upstream file digest mismatch")
+        lines = [line for line in data.splitlines() if line.strip() and not line.startswith(b"%")]
+        require(tuple(map(int, lines[0].split())) == (m["rows"], m["columns"], m["nnz"]), "upstream shape mismatch")
+        require(Counter(tuple(map(int, line.split()[:2])) for line in lines[1:]) == Counter(coords), "upstream pattern mismatch")
+    loads = Counter(p for _, _, p in rows)
+    cap = 103 * ((len(rows) + 3) // 4) // 100
+    require(cap == m["cap"] and max(loads.values()) <= cap, "load exceeds cap")
+    nets = [defaultdict(set), defaultdict(set)]
+    for i, j, p in rows:
+        nets[0][i].add(p)
+        nets[1][j].add(p)
+    costs = [sum(len(v) - 1 for v in group.values()) for group in nets]
+    if candidate is None:
+        require(sum(costs) == m["volume"], "wrong communication volume")
+    print(f"{name}: rows {costs[0]} + columns {costs[1]} = {sum(costs)}, loads {[loads[p] for p in range(1,5)]}, cap {cap}", flush=True)
+    if candidate is not None:
+        gap=sum(costs)-m["volume"]
+        print(f"Difference from reported optimum: {gap:+d}",flush=True)
+        if gap<0:raise ValueError("valid lower-cost witness challenges the published lower bound")
+    return rows
+
+
+def check_baseline():
+    folder=ROOT/"records/kahypar"
+    runs=[json.loads(line) for line in (folder/"scores.jsonl").read_text().splitlines()]
+    require(len(runs)==300,"unexpected baseline run count")
+    for name in ("ch4-4-b1", "Maragal_1", "Trefethen_20b"):
+        m = INSTANCES[name]
+        batch=[row for row in runs if row["matrix"]==name]
+        require(sorted(x["seed"] for x in batch)==list(range(100)),"duplicate or missing seeds")
+        for row in batch:
+            loads=row["loads"]
+            require(len(loads)==4 and min(loads)>=0 and max(loads)<=m["cap"] and sum(loads)==m["nnz"],"invalid baseline loads")
+            require(row["volume"]>=m["volume"],"baseline contradicts reported lower bound")
+        best=min(row["volume"] for row in batch)
+        path=folder/(name+".txt")
+        lines=[tuple(map(int,line.split())) for line in path.read_text().splitlines()]
+        require(digest(coords_bytes([(i,j) for i,j,_ in lines]))==m["coordinate_sha256"],"baseline coordinates differ")
+        require(all(1<=p<=4 for i,j,p in lines),"invalid baseline owner")
+        counts=Counter(p for i,j,p in lines)
+        load=[counts[i] for i in range(1,5)]
+        value=sum(len({(entry[axis],entry[2]) for entry in lines})-len({entry[axis] for entry in lines}) for axis in (0,1))
+        require(value==best and any(x["volume"]==value and x["loads"]==load for x in batch),"best baseline partition mismatch")
+
+
+def tref_records():
+    rows = [json.loads(line) for line in (ROOT / "records/trefethen-ranges.jsonl").read_text().splitlines()]
+    expected = {(lane, i, n) for lane, n in (("low", 24), ("high", 96)) for i in range(n)}
+    indexed = {(x["lane"], x["index"], x["count"]): x for x in rows}
+    require(len(rows) == len(indexed) == 120 and set(indexed) == expected, "range coverage incomplete")
+    for (lane, i, n), row in indexed.items():
+        require(row["matrix_sha256"] == INSTANCES["Trefethen_20b"]["coordinate_sha256"], "range belongs to a different matrix")
+        require(row["terminal"].startswith(f"COVERED_RANGE budget 30 profiles 1069885 shard {i}/{n} "), "incomplete range")
+        require(row["profile_sha256"] == TREF_TABLE, "incorrect Trefethen profile table")
+    return indexed
+
+
+def ibm_records():
+    rows = [json.loads(line) for line in (ROOT / "records/ibm32-ranges.jsonl").read_text().splitlines()]
+    expected = {(lane, i, n) for lane, n in (("low", 24), ("high", 96)) for i in range(n)}
+    data = {(r["lane"], r["index"], r["count"]): r for r in rows}
+    require(len(rows) == 120 and set(data) == expected, "incomplete ibm32 records")
+    for (lane, i, n), r in data.items():
+        require(r["matrix_sha256"] == INSTANCES["ibm32"]["coordinate_sha256"], "incorrect matrix")
+        require(r["profile_sha256"] == IBM_TABLE, "incorrect profile table")
+        final = f"COVERED_RANGE budget 24 profiles 3837194 shard {i}/{n} "
+        if "terminal" in r:
+            require(r["terminal"].startswith(final), "incomplete direct exclusion")
+        else:
+            count = r["canonical"]
+            require(lane == "high" and 0 <= r["pending"] <= count, "bad pending count")
+            require(r["prescreen"].startswith(f"FILTERED_RANGE budget 24 profiles {count} shard 0/1 symmetries 0 pairs {count} "), "incomplete filter")
+            if r["pending"]:
+                require(r["residual"].startswith(final), "missing residual exclusion")
+            else:
+                require(r["residual"] is None and r["pending_sha256"] == digest(b""), "unexpected residual")
+    require(sum(r["canonical"] for r in rows) == 3837194, "missing candidates")
+    return data
+
+
+TREF_TABLE = "13cd23de2fa55e227c5bf5ec86fe3982a048a4fcd571f8adf0b4c64a446fbf80"
+IBM_TABLE = "4130252186c6d77cd526f7ab04144ca5f269b04097d1cc37e7919419abf1a4e5"
+
+
+def ibm_replay(coo, work, data, jobs, sample):
+    sub = SRC / "ibm"
+    gen = build(work, "profiles", [sub / "profiles.cpp"], True)
+    table = work / "profiles.txt"
+    run([gen, coo, 16, table], work)
+    require(digest(table.read_bytes()) == IBM_TABLE, "regenerated profile table differs")
+    low = build(work, "low", [sub / "low.cpp", SRC / "paired/halves.cpp"], True)
+    listing = build(work, "shards", [sub / "shard_list.cpp"], True)
+    pre = build(work, "filter", [sub / "filter.cpp", SRC / "paired/halves.cpp"], True)
+    end = build(work, "residual", [sub / "residual.cpp"], True)
+
+    def one(key):
+        lane, index, n = key
+        r = data[key]
+        stem = work / f"{lane}-{index}"
+        wit = stem.with_suffix(".wit")
+        final = f"COVERED_RANGE budget 24 profiles 3837194 shard {index}/{n} "
+        if lane == "low":
+            out = run([low, coo, table, 0, 16, 24, wit, 15, index, n], work)
+            require(out == r["terminal"], "low-range replay differs")
+            return
+        entries = run([listing, coo, table, 15, 24, lane, index], work).splitlines()
+        candidates = []
+        for line in entries[1:]:
+            pos, weight, value = line.split()
+            mask = int(value, 16)
+            require(int(pos) % n == index and int(weight) == mask.bit_count() in (15, 16), "bad candidate")
+            candidates.append(mask)
+        allowed = set(candidates)
+        require(len(candidates) == len(allowed) == r["canonical"], "candidate count differs")
+        batch = stem.with_suffix(".hex")
+        batch.write_text("".join(f"{x:x}\n" for x in candidates))
+        if "candidates_sha256" in r:
+            require(digest(batch.read_bytes()) == r["candidates_sha256"], "candidate identities differ")
+        pending = stem.with_suffix(".pending")
+        args = [pre, coo, batch, 0, 16, 24, wit, 17, 0, 1, pending]
+        step = subprocess.run([str(x) for x in args], cwd=work, capture_output=True, text=True, check=True)
+        out = step.stdout.strip()
+        count = len(candidates)
+        require(out.startswith(f"FILTERED_RANGE budget 24 profiles {count} shard 0/1 symmetries 0 pairs {count} "), "filter did not exclude or defer every candidate")
+        left = [int(x, 16) for x in pending.read_text().splitlines()]
+        require(len(left) == len(set(left)) and set(left) <= allowed, "invalid residual masks")
+        require(step.stderr.splitlines()[-1:] == [f"PENDING {len(left)}"], "filter residual count differs")
+        if left:
+            out = run([end, coo, table, 0, 16, 24, wit, 15, index, n, pending], work)
+            require(out.startswith(final), "residual search did not exclude the range")
+        require(wit.stat().st_size == 0, "unexpected feasible assignment")
+
+    with ThreadPoolExecutor(max_workers=jobs) as workers:
+        for _ in workers.map(one, [sample] if sample else sorted(data)):
+            pass
+
+
+def run(cmd, work):
+    result = subprocess.run([str(x) for x in cmd], cwd=work, text=True, stdout=subprocess.PIPE, check=True)
+    return result.stdout.strip()
+
+
+def build(work, name, files, cpp=False):
+    binary = work / name
+    compiler = shlex.split(os.environ.get("CXX" if cpp else "CC", "c++" if cpp else "cc"))
+    run([*compiler, "-std=c++20" if cpp else "-std=c11", "-O3", *files, "-o", binary], work)
+    return binary
+
+
+def replay(name, rows, work, evidence, jobs, sample):
+    coo = work / "coordinates"
+    coo.write_bytes(coords_bytes([(i, j) for i, j, _ in rows]))
+    if name == "ibm32":
+        ibm_replay(coo, work, evidence, jobs, sample)
+        if sample is not None:
+            print("One ibm32 range replayed. A full exclusion requires all 120.")
+            return
+    elif name == "ch4-4-b1":
+        sub = SRC / "ch4"
+        small = run([sys.executable, sub / "exclude18.py", coo], work)
+        require(small.endswith("Excluded every communication volume through 18."), "missing exclusion through 18")
+        binary = build(work, "search", [sub / "sparse_support_exact.cpp"], True)
+        args = [sys.executable, sub / "search.py", "--binary", binary, "--matrix", coo,
+                "--witness", ROOT / "witnesses/ch4-4-b1.txt", "--seconds", "86400"]
+        require("No assignment with CV 19 in any of the 50 necessary profiles." in run(args, work), "missing exclusion at 19")
+        require(len(run([*args, "--positive-control"], work).splitlines()) == len(rows), "positive control failed")
+    elif name == "Maragal_1":
+        byrow = defaultdict(list)
+        for i, j, _ in rows:
+            byrow[i].append(j - 1)
+        matrix = work / "rows.txt"
+        matrix.write_text("32 14\n" + "".join(" ".join(map(str, sorted(byrow[i]))) + "\n" for i in range(1, 33)))
+        sub = SRC / "maragal"
+        table = build(work, "table", [sub / "rtab_g.c"])
+        search = build(work, "search", [sub / "exact_g4.c"])
+        run([table, matrix, "table.bin", "minimum.txt"], work)
+        # A feasible coloring gives a positive control with a single triple of masks.
+        cuts = []
+        for half in ({1,2}, {1,3}, {1,4}):
+            sides = defaultdict(set)
+            for _, j, p in rows:
+                sides[j].add(p in half)
+            cuts.append(sum(1 << (j-1) for j, values in sides.items() if len(values) == 2))
+        x, y, z = sorted(cuts)
+        args = [matrix, "table.bin", "minimum.txt"]
+        pos = run([search, "29", "positive", str(x), str(y), str(x & y & z), *args], work)
+        require(re.search(r"feasible [1-9][0-9]*$", pos), "known Maragal partition rejected")
+        actual = run([search, "28", "negative", "-1", "0", "0", *args], work)
+        expected = (ROOT / "records/maragal-exclusion.txt").read_text().strip()
+        require(actual == expected, "Maragal complete run disagrees with recorded counts")
+    else:
+        sub = SRC / "paired"
+        generator = build(work, "profiles", [sub / "profiles.cpp"], True)
+        engines = {lane: build(work, lane, [sub / (lane+".cpp")] + ([sub / "halves.cpp"] if lane=="low" else []), True) for lane in ("low","high")}
+        table = work / "profiles.txt"
+        run([generator, coo, "20", table], work)
+        require(digest(table.read_bytes()) == TREF_TABLE, "recomputed profile table differs")
+        def one(key):
+            lane,i,n=key
+            text = run([engines[lane],coo,table,"16","20","30",work/f"{lane}-{i}.wit","19",str(i),str(n)],work)
+            require(text.splitlines()[-1] == evidence[key]["terminal"], "different result for "+str(key))
+            return key
+        keys = list(evidence) if sample is None else [sample]
+        with ThreadPoolExecutor(max_workers=jobs) as workers:
+            for _ in workers.map(one, keys):
+                pass
+        if sample is not None:
+            print("One search range replayed. A full exclusion requires all 120.", flush=True)
+            return
+    print(f"{name}: lower bound recomputed; optimum {INSTANCES[name]['volume']}", flush=True)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--full",action="store_true",help="compile solvers and recompute lower bounds")
+    p.add_argument("--case",choices=tuple(INSTANCES))
+    p.add_argument("--score",type=Path,metavar="FILE",help="score a different partition and show its gap to the reported optimum")
+    p.add_argument("--range",metavar="LANE/INDEX",help="replay one ibm32 or Trefethen_20b range")
+    p.add_argument("--work",type=Path,help="parent directory for isolated temporary build files")
+    p.add_argument("--jobs",type=int,default=1,help="parallel search ranges")
+    p.add_argument("--upstream",type=Path,help="directory containing the original benchmark files listed in instances.json")
+    a=p.parse_args()
+    if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
+        p.error("lower-bound scripts use Python assertions; enable them")
+    if a.jobs<1:p.error("--jobs must be positive")
+    if a.score:
+        if not a.case or a.full or a.range:p.error("--score requires --case and a partition file")
+        witness(a.case,a.upstream,a.score)
+        return
+    records_by_case={"Trefethen_20b":tref_records(), "ibm32":ibm_records()}
+    check_baseline()
+    sample=None
+    if a.range:
+        if a.case not in (None,"Trefethen_20b","ibm32"):p.error("--range requires ibm32 or Trefethen_20b")
+        a.case=a.case or "Trefethen_20b"
+        try:
+            lane, index = a.range.split("/");sample = lane,int(index),{"low":24,"high":96}[lane]
+            if sample not in records_by_case[a.case]:raise ValueError
+        except (KeyError,ValueError):p.error("use low/0 through low/23 or high/0 through high/95")
+    if a.work:a.work.mkdir(exist_ok=True,parents=True)
+    for name in ([a.case] if a.case else INSTANCES):
+        rows=witness(name,a.upstream)
+        if a.full or sample:
+            with tempfile.TemporaryDirectory(prefix="fourway-",dir=a.work) as tmp:
+                replay(name,rows,Path(tmp).resolve(),records_by_case.get(name),a.jobs,sample)
+    if not a.full and not sample:
+        print("Witness checks passed. Use --full to replay the exhaustive lower bounds.")
+if __name__ == "__main__": main()

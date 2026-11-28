@@ -1,0 +1,1 @@
+T 28 triples 865464 labelings 43102114 leaves 38055037 leafsearch 0 feasible 0

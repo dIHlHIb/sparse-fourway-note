@@ -1,0 +1,10 @@
+Completed 1/9 pair 7859 triple 978965 exact 0
+Completed 2/9 pair 8385 triple 1127639 exact 0
+Completed 3/9 pair 75855 triple 27060049 exact 0
+Completed 4/9 pair 94757 triple 37791847 exact 0
+Completed 5/9 pair 97736 triple 40398455 exact 16
+Completed 6/9 pair 117876 triple 53124076 exact 443
+Completed 7/9 pair 119024 triple 53956331 exact 443
+Completed 8/9 pair 155293 triple 69206145 exact 635
+Completed 9/9 pair 155293 triple 69206145 exact 635
+No assignment with CV 19 in any of the 50 necessary profiles.
